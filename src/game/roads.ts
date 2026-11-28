@@ -23,9 +23,10 @@ interface Exit { node: number; x: number; z: number; tx: number; tz: number; sco
 
 const ROAD_OPTS = (): BuildOptions => ({ kind: 'road', type: 'road', tracks: 1, heightOffset: 0, crossing: 'auto', owner: -1, town: true });
 
-/** Longest single bridge over water and longest tunnel a generated country road may have (and the
- * limits of the second pass that reaches towns the first one left unconnected). */
-const MAX_WATER = 14, MAX_TUNNEL = 18, MAX_WATER_2 = 36, MAX_TUNNEL_2 = 40;
+/** Longest single water bridge, dry valley viaduct and tunnel a generated country road may have
+ * (pass 1 avoids structures; pass 2 relaxes only for towns still cut off by mountains or water). */
+const MAX_WATER = 12, MAX_VIADUCT = 8, MAX_TUNNEL = 8;
+const MAX_WATER_2 = 34, MAX_VIADUCT_2 = 18, MAX_TUNNEL_2 = 24;
 
 export function generateIntercityRoads(g: Game, o: { detour?: number; maxExtra?: number } = {}): RoadGenStats {
   const t0 = performance.now();
@@ -68,8 +69,8 @@ export function generateIntercityRoads(g: Game, o: { detour?: number; maxExtra?:
     tries2[p.a]++; tries2[p.b]++;
     if (attempt(p.a, p.b, p.d, true)) { parent[find(p.a)] = find(p.b); st.mst++; }
   }
-  // shortcuts where the network detour is long (not past a third town: its own roads serve that)
-  const detour = o.detour ?? 1.6, maxExtra = o.maxExtra ?? Math.ceil(n * 0.6);
+  // shortcuts where the network detour is genuinely long (never skimming past a third town)
+  const detour = o.detour ?? 1.85, maxExtra = o.maxExtra ?? Math.ceil(n * 0.35);
   for (const p of pairs) {
     if (st.extra >= maxExtra) break;
     if (p.d > size * 0.35 || tried.has(p.a * n + p.b) || fails[p.a] >= 4 || fails[p.b] >= 4) continue;
@@ -82,7 +83,7 @@ export function generateIntercityRoads(g: Game, o: { detour?: number; maxExtra?:
   return st;
 }
 
-/** Does the straight line between two towns pass through another town? */
+/** Does the straight line between two towns pass through or skim close past another town? */
 function throughTown(towns: Town[], a: number, b: number): boolean {
   const A = towns[a], B = towns[b];
   const dx = B.x - A.x, dz = B.z - A.z, l2 = dx * dx + dz * dz || 1;
@@ -90,7 +91,7 @@ function throughTown(towns: Town[], a: number, b: number): boolean {
     if (i === a || i === b) return false;
     const f = ((t.x - A.x) * dx + (t.z - A.z) * dz) / l2;
     if (f <= 0.05 || f >= 0.95) return false;
-    return Math.hypot(A.x + dx * f - t.x, A.z + dz * f - t.z) < t.radius + 6;
+    return Math.hypot(A.x + dx * f - t.x, A.z + dz * f - t.z) < t.radius + 18;
   });
 }
 
@@ -161,19 +162,51 @@ function clearAhead(g: Game, x: number, z: number, tx: number, tz: number): bool
   return true;
 }
 
-/** Longest contiguous water stretch and tunnel of a profiled route. */
-function structureRuns(prof: ChainProfile): { water: number; tunnel: number } {
-  let water = 0, tunnel = 0, w0 = -1, t0 = -1;
+/** Longest contiguous water bridge, dry valley viaduct, tunnel, and total bridge length of a profiled route. */
+function structureRuns(prof: ChainProfile): { water: number; viaduct: number; tunnel: number; bridgeTotal: number } {
+  let water = 0, viaduct = 0, tunnel = 0, bridgeTotal = 0;
+  let w0 = -1, v0 = -1, t0 = -1;
   const n = prof.s.length;
   for (let i = 0; i <= n; i++) {
     const wet = i < n && prof.terr[i] < WATER_Y + 0.05;
+    const dryBr = i < n && !wet && prof.y[i] - prof.terr[i] > 1.1;
     const deep = i < n && prof.y[i] - prof.terr[i] < -1.9;
+    if (i > 0 && i < n && (wet || dryBr)) bridgeTotal += prof.s[i] - prof.s[i - 1];
     if (wet && w0 < 0) w0 = i;
     if (!wet && w0 >= 0) { water = Math.max(water, prof.s[i - 1] - prof.s[w0]); w0 = -1; }
+    if (dryBr && v0 < 0) v0 = i;
+    if (!dryBr && v0 >= 0) { viaduct = Math.max(viaduct, prof.s[i - 1] - prof.s[v0]); v0 = -1; }
     if (deep && t0 < 0) t0 = i;
     if (!deep && t0 >= 0) { tunnel = Math.max(tunnel, prof.s[i - 1] - prof.s[t0]); t0 = -1; }
   }
-  return { water, tunnel };
+  return { water, viaduct, tunnel, bridgeTotal };
+}
+
+/** Fraction of a planned country road's interior that runs nearly parallel right beside an existing country road. */
+function roadAlongside(g: Game, prof: ChainProfile, radius = 26): number {
+  const net = g.world.net, n = prof.s.length, L = prof.s[n - 1] ?? 0;
+  if (L < 45) return 0;
+  const skip = Math.min(20, L * 0.2);
+  let total = 0, hit = 0;
+  const p = { x: 0, y: 0, z: 0 }, d = { x: 0, y: 0, z: 0 };
+  let lastS = -1e9;
+  for (let i = 1; i + 1 < n; i++) {
+    const s = prof.s[i];
+    if (s < skip || s > L - skip || s - lastS < 8) continue;
+    lastS = s;
+    const tx = prof.x[i + 1] - prof.x[i - 1], tz = prof.z[i + 1] - prof.z[i - 1];
+    const tl = Math.hypot(tx, tz) || 1;
+    const ux = tx / tl, uz = tz / tl;
+    total++;
+    const x = prof.x[i], z = prof.z[i];
+    const ne = net.nearestEdge(x, z, radius, 'road', (e) => e.type === 'road');
+    if (ne) {
+      net.pointAt(ne.edge, ne.s, p, d);
+      const dl = Math.hypot(d.x, d.z) || 1;
+      if (Math.abs((ux * d.x + uz * d.z) / dl) > 0.72) hit++;
+    }
+  }
+  return total ? hit / total : 0;
 }
 
 /** Build a country road between two towns; returns its length (centre to centre) or null. */
@@ -273,9 +306,11 @@ function planRoad(g: Game, xa: Exit, to: OPoint, goal: number, skip: Town[], rel
   const from: OPoint = { x: xa.x, z: xa.z, tx: xa.tx, tz: xa.tz };
   const ends = [from, to, { x: from.x + from.tx * lead, z: from.z + from.tz * lead }, { x: to.x - to.tx * lead, z: to.z - to.tz * lead }];
   const ex = new Set<number>([...na.edges, ...nb.edges]);
+  const cell = Math.min(10, Math.max(4, Math.ceil(g.world.size / 128)));
   const plan = runGen(routeGen(g, from, to, {
     kind: 'road', owner: -1, tracks: 1, y0: na.y, y1: nb.y, avoid: avoidZones(g, skip, ends), exclude: ex, roadJunctions: true,
-    buildingCost: 8, lead, slopeCost: relaxed ? 2.5 : 3.0, waterCost: relaxed ? 12 : 22, maxExpand: 120000, rmax: 80, rgood: 12, minR: 5, retries: 2,
+    buildingCost: 8, lead, cell, slopeCost: relaxed ? 4.0 : 6.0, waterCost: relaxed ? 14 : 24, gradeMargin: 0.95,
+    maxExpand: 140000, rmax: 34, rgood: 9, minR: 5, retries: 2,
   }));
   if (typeof plan === 'string') return plan;
   const prof = plan.prof;
@@ -283,7 +318,10 @@ function planRoad(g: Game, xa: Exit, to: OPoint, goal: number, skip: Town[], rel
   if (L > gap * (relaxed ? 2.4 : 2.1) + 30) return 'detour too long';
   const runs = structureRuns(prof);
   if (runs.water > (relaxed ? MAX_WATER_2 : MAX_WATER)) return `water crossing ${runs.water.toFixed(0)} u`;
+  if (runs.viaduct > (relaxed ? MAX_VIADUCT_2 : MAX_VIADUCT)) return `valley viaduct ${runs.viaduct.toFixed(0)} u`;
   if (runs.tunnel > (relaxed ? MAX_TUNNEL_2 : MAX_TUNNEL)) return `tunnel ${runs.tunnel.toFixed(0)} u`;
+  if (!relaxed && runs.bridgeTotal > 18) return `too much bridge ${runs.bridgeTotal.toFixed(0)} u`;
+  if (!relaxed && roadAlongside(g, prof) >= 0.3) return 'alongside existing road';
   return plan;
 }
 
