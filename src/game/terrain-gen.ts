@@ -27,11 +27,14 @@ export function generateHeights(world: World, opt: TerrainOptions) {
   // the slowly varying layers on a coarse grid (C units), interpolated: continents, mountain ranges and a
   // gentle domain warp of the hills (no regular noise pattern)
   const C = 4, cn = Math.ceil(s / C) + 1;
-  const cont = new Float32Array(cn * cn), mask = new Float32Array(cn * cn), wx = new Float32Array(cn * cn), wz = new Float32Array(cn * cn);
+  const cont = new Float32Array(cn * cn), mask = new Float32Array(cn * cn), vari = new Float32Array(cn * cn), wx = new Float32Array(cn * cn), wz = new Float32Array(cn * cn);
+  const varF = contF * 0.85;
   for (let cz = 0; cz < cn; cz++) for (let cx = 0; cx < cn; cx++) {
     const x = cx * C, z = cz * C, k = cz * cn + cx;
     cont[k] = n1.fbm(x * contF + 11.3, z * contF - 7.1, 3);
     mask[k] = smooth(0.05, 0.55, n3.fbm(x * maskF + 40, z * maskF - 30, 2));
+    // regional variety (OpenTTD-style): broad plains in some regions, rolling hills in others
+    vari[k] = 0.35 + 0.85 * smooth(-0.25, 0.45, n1.fbm(x * varF - 23.7, z * varF + 19.3, 2));
     wx[k] = n5.fbm(x / 170, z / 170, 2) * 12;
     wz[k] = n5.fbm(x / 170 + 51.7, z / 170 - 73.1, 2) * 12;
   }
@@ -44,17 +47,18 @@ export function generateHeights(world: World, opt: TerrainOptions) {
       const k1 = k + 1, k2 = k + cn, k3 = k + cn + 1;
       const c = cont[k] * w00 + cont[k1] * w10 + cont[k2] * w01 + cont[k3] * w11;
       const m = mask[k] * w00 + mask[k1] * w10 + mask[k2] * w01 + mask[k3] * w11;
+      const v = vari[k] * w00 + vari[k1] * w10 + vari[k2] * w01 + vari[k3] * w11;
       const ux = x + wx[k] * w00 + wx[k1] * w10 + wx[k2] * w01 + wx[k3] * w11;
       const uz = z + wz[k] * w00 + wz[k1] * w10 + wz[k2] * w01 + wz[k3] * w11;
       // (the finest hill octave is left to the detail layer)
-      const hills = n2.fbm(ux * hillF, uz * hillF, 4, 2.0, 0.5);
+      const hills = n2.fbm(ux * hillF, uz * hillF, 4, 2.0, 0.5) * v;
       const ridge = m > 0.001 ? n3.ridged(ux * mtnF, uz * mtnF, 5) * m : 0;
-      const detail = n4.fbm(x / 18, z / 18, 3) * 0.6;
+      const detail = n4.fbm(x / 18, z / 18, 3) * (0.35 + 0.35 * v);
       const ex = Math.min(x, s - x) / s, ez = Math.min(z, s - z) / s;
       const edge = smooth(0, 0.1, Math.min(ex, ez));
       let h = seaBias + c * amp.base * 2.2 + hills * amp.hill + ridge * amp.mtn + detail - (1 - edge) * 4;
-      // gentle valley floors: compress low land a bit
-      if (h > 0 && h < 4) h = h * 0.85;
+      // smooth valley-floor compression: broad buildable lowlands without a step at h = 6
+      if (h > 0 && h < 6) h *= 0.72 + 0.28 * (h / 6);
       world.h[z * s1 + x] = h;
     }
   }

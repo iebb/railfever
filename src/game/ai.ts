@@ -1995,7 +1995,7 @@ export class AIController {
       const townFails = this.railTownFailures();
       const rivals = this.rivalRailPairs();
       const T = g.towns.list;
-      const maxRailDist = Math.max(360, Math.min(720, Math.round(g.world.size * 0.45)));
+      const maxRailDist = Math.max(450, Math.min(900, Math.round(g.world.size * 0.55)));
       railPairs: for (let i = 0; i < T.length; i++) for (let j = i + 1; j < T.length; j++) {
         const A = T[i], B = T[j];
         if (A.pop < 250 || B.pop < 250 || Math.abs(A.x - B.x) > maxRailDist || Math.abs(A.z - B.z) > maxRailDist) continue;
@@ -2536,7 +2536,7 @@ export class AIController {
    */
   private agrees(other: number): boolean {
     const g = this.game, me = this.companyId, co = g.companies[other];
-    return other === me || (other > 0 && !!co?.ai && !co.defunct && g.accessPolicy(me) === 'open' && g.accessPolicy(other) === 'open'
+    return other === me || (!!co?.ai && !co.defunct && g.accessPolicy(me) === 'open' && g.accessPolicy(other) === 'open'
       && g.canUse(me, other) && g.canUse(other, me));
   }
 
@@ -2600,7 +2600,7 @@ export class AIController {
     const lostMail = this.retainedMailLoss(line, stations, fleet, before, after);
     const amortisation = 0.045 - 0.03 * this.config.risk, years = 1 / (0.03 + amortisation);
     let score = 0;
-    for (const addedTrains of fleet.length ? [0, 1, 2] : [1, 2]) {
+    for (const addedTrains of fleet.length ? [0, 1, 2, 3] : [1, 2, 3]) {
       const rates = addedTrains / cycle.seconds + after.reduce((n, c) => n + 1 / c.seconds, 0);
       const totalFleet = addedTrains + after.length;
       const headway = 2 / rates, kmh = (lengths.reduce((n, d) => n + d, 0) + len) * UNIT_M / 1000 / (totalFleet / rates / 3600);
@@ -3170,14 +3170,14 @@ export class AIController {
    */
   private townBeyond(A: Town, B: Town): Town | null {
     const ux = B.x - A.x, uz = B.z - A.z, ul = Math.hypot(ux, uz) || 1;
-    const maxLen = Math.max(320, Math.round(this.game.world.size * 0.35));
+    const maxLen = Math.max(400, Math.round(this.game.world.size * 0.45));
     let best: Town | null = null, bs = 0;
     for (const C of this.game.towns.list) {
       if (C === A || C === B || C.pop < 250) continue;
       const vx = C.x - B.x, vz = C.z - B.z, vl = Math.hypot(vx, vz);
       if (vl < 50 || vl > maxLen) continue;
       const cos = (ux * vx + uz * vz) / (ul * vl);
-      if (cos <= 0.5) continue;
+      if (cos <= 0.4) continue;
       const sc = cos * Math.sqrt(C.pop) / (vl + 50);
       if (sc > bs) { bs = sc; best = C; }
     }
@@ -3381,7 +3381,7 @@ export class AIController {
     // (a terminus of our own right beside another company's station would duplicate it: join that station's approach
     // where a junction fits, whatever share of the new site's catchment it covers)
     const duplicate = !!S && S.owner !== owner && Math.hypot(S.x - pr.b.x, S.z - pr.b.z) - (S.rail!.length + PLATFORM) / 2 <= XLINK_REACH;
-    if (S && (joinId >= 0 || this.newCatchShare(pr.b) < 0.6 || duplicate)) {
+    if (S && (joinId >= 0 || this.newCatchShare(pr.b) < 0.78 || duplicate)) {
       watch(S);
       if (hs && S.rail!.length < hsUnit!.length + 0.4) return fail('existing station platforms too short', 720);
       for (const J of this.approachJunctions(S, frontA).slice(0, 4)) {
@@ -4117,13 +4117,14 @@ export class AIController {
       if (!sA?.rail) continue;
       let sB: Station | undefined, bd = 0;
       for (const sid of l.stops) { const s = g.stations.get(sid); const d = s ? Math.hypot(s.x - sA.x, s.z - sA.z) : 0; if (s && d > bd) { bd = d; sB = s; } }
-      if (!sB?.rail || bd < 60 || bd > 260) continue;
+      const maxShareDist = Math.max(450, Math.round(g.world.size * 0.65));
+      if (!sB?.rail || bd < 60 || bd > maxShareDist) continue;
       const A = g.towns.list[sA.townId], B = g.towns.list[sB.townId];
       if (!A || !B || A === B) continue;
       const key = 'share' + o + ':' + this.pairKey(sA.id, sB.id);
       if (this.isFailed(key) || own.some((x) => x.kind === 'rail' && x.towns.includes(A.id) && x.towns.includes(B.id))) continue;
-      // a free platform for our train at both ends (each train waits for a free path, so this cannot jam)
-      const room = Math.min(sA.rail.tracks, sB.rail.tracks) - Math.max(trainsAt.get(sA.id) ?? 0, trainsAt.get(sB.id) ?? 0);
+      // enough platform slots at both ends (lineCapacity below still guards against jams on the trunk)
+      const room = Math.min(sA.rail.tracks, sB.rail.tracks) * 2 - Math.max(trainsAt.get(sA.id) ?? 0, trainsAt.get(sB.id) ?? 0);
       if (room < 1) continue;
       if (l.vehicles.length >= this.lineCapacity(l)) continue;
       // Quote the actual shared route's full cost and our train's own wear.
@@ -4140,7 +4141,7 @@ export class AIController {
       const feeItems = [...items, ...[...new Set(l.stops)].map(id => g.stations.get(id)!).filter(Boolean)];
       const fees = [...new Set(feeItems.map(item => item.owner))].reduce((n, owner) => n + g.accessChargeEstimate(me, owner, feeItems, 1 / (l.vehicles.length + 1), items.filter(e => e.owner === owner).reduce((w, e) => w + e.len * wear, 0)), 0);
       const net = Math.min(D.pair(A.id, B.id) * 0.3 * 12 * Math.min(1, part), sv.seats) * sv.perPax - sv.running * 0.5 - 100_000 - fees;
-      const score = Math.sqrt(Math.max(0, net / 1_000_000)) * this.config.focus.rail * this.config.focus.rail;
+      const score = Math.sqrt(Math.max(0, net / 1_000_000)) * 1.15 * this.config.focus.rail * this.config.focus.rail;
       opts.push({ score, kind: 'share', towns: [A.id, B.id], hub: sA.id, share: [o, sA.id, sB.id, joinable ? l.id : -1] });
     }
   }

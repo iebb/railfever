@@ -222,7 +222,7 @@ export function createCorridorKernel(snapshot: CorridorSnapshot) {
           const wc = this.opts.waterCost ?? 4.5;
           if (f & 2) c += d * wc;
           if (f & 4) c += 22 * bcost;
-          if (f & 8) c += 9;
+          if (f & 8) c += this.opts.networkCost ?? 9;
           if (dt) c += C * 0.8;
           if (this.opts.parallel && this.alongside(v, di)) c += d * this.opts.parallel;
           const nc = this.gcost[s] + c;

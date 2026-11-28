@@ -209,10 +209,66 @@ function roadAlongside(g: Game, prof: ChainProfile, radius = 26): number {
   return total ? hit / total : 0;
 }
 
+/**
+ * OpenTTD/JGRPP-style trunk-and-branch: if an existing country road already connected to `other`
+ * passes much closer to `from` than `other` itself, branch `from` into that trunk via a T-junction
+ * instead of building a second parallel highway all the way to `other`.
+ */
+function tryBranchToTrunk(g: Game, A: Town, B: Town, d: number, st: RoadGenStats, relaxed: boolean): number | null {
+  if (d < 55) return null;
+  const w = g.world, net = w.net;
+  const comp = roadComponents(g);
+  const nA = net.nearestNode(A.x, A.z, A.radius + 6, 'road', (n) => n.edges.length > 0);
+  const nB = net.nearestNode(B.x, B.z, B.radius + 6, 'road', (n) => n.edges.length > 0);
+  if (!nA || !nB) return null;
+  const cA = comp.get(nA.id), cB = comp.get(nB.id);
+  if (cA === undefined || cB === undefined || cA === cB) return null;
+  const cands: { from: Town; other: Town; n: NNode; dn: number; toOther: number }[] = [];
+  for (const n of net.nodes.values()) {
+    if (n.kind !== 'road' || n.edges.length !== 2) continue;
+    const cn = comp.get(n.id);
+    if (cn !== cA && cn !== cB) continue;
+    const es = n.edges.map((id) => net.edges.get(id)!);
+    if (es.some((e) => e.owner !== -1 || e.type !== 'road' || e.station >= 0 || e.depot >= 0)) continue;
+    const h = w.heightAt(n.x, n.z);
+    if (h < WATER_Y + 0.2 || Math.abs(n.y - h) > 0.4) continue;
+    const from = cn === cB ? A : B, other = cn === cB ? B : A;
+    const dn = Math.hypot(n.x - from.x, n.z - from.z);
+    if (dn < from.radius + 12 || dn > d * 0.72) continue;
+    const toOther = Math.hypot(n.x - other.x, n.z - other.z);
+    if (toOther > d * 0.92) continue;
+    cands.push({ from, other, n, dn, toOther });
+  }
+  if (!cands.length) return null;
+  cands.sort((p, q) => p.dn - q.dn || p.n.id - q.n.id);
+  const picked: typeof cands = [];
+  for (const c of cands) {
+    if (picked.length >= 2) break;
+    if (picked.some((p) => Math.hypot(p.n.x - c.n.x, p.n.z - c.n.z) < 20)) continue;
+    picked.push(c);
+  }
+  for (const c of picked) {
+    const ux = (c.n.x - c.from.x) / (c.dn || 1), uz = (c.n.z - c.from.z) / (c.dn || 1);
+    const exits = townExits(g, c.from, ux, uz);
+    const ld = net.leaveDir(net.edges.get(c.n.edges[0])!, c.n.id);
+    for (const xa of exits.slice(0, 2)) {
+      let tx = -ld.z, tz = ld.x;
+      if (tx * (c.n.x - xa.x) + tz * (c.n.z - xa.z) < 0) { tx = -tx; tz = -tz; }
+      const pr = planRoad(g, xa, { x: c.n.x, z: c.n.z, tx, tz }, c.n.id, [c.from, c.other], relaxed);
+      if (typeof pr === 'string') continue;
+      const built = commitRoad(g, xa, c.n.id, pr, st, `${c.from.name} - trunk (${c.other.name})`);
+      if (typeof built === 'number') return built + Math.hypot(xa.x - c.from.x, xa.z - c.from.z) + c.toOther;
+    }
+  }
+  return null;
+}
+
 /** Build a country road between two towns; returns its length (centre to centre) or null. */
 function connect(g: Game, A: Town, B: Town, st: RoadGenStats, relaxed = false): number | null {
   const net = g.world.net;
   const d = Math.hypot(B.x - A.x, B.z - A.z) || 1;
+  const branched = tryBranchToTrunk(g, A, B, d, st, relaxed);
+  if (branched !== null) return branched;
   const ux = (B.x - A.x) / d, uz = (B.z - A.z) / d;
   const ea = townExits(g, A, ux, uz), eb = townExits(g, B, -ux, -uz);
   if (!ea.length || !eb.length) { st.log.push(`${A.name} - ${B.name}: no way out of ${ea.length ? B.name : A.name}`); return null; }
@@ -309,7 +365,7 @@ function planRoad(g: Game, xa: Exit, to: OPoint, goal: number, skip: Town[], rel
   const cell = Math.min(10, Math.max(4, Math.ceil(g.world.size / 128)));
   const plan = runGen(routeGen(g, from, to, {
     kind: 'road', owner: -1, tracks: 1, y0: na.y, y1: nb.y, avoid: avoidZones(g, skip, ends), exclude: ex, roadJunctions: true,
-    buildingCost: 8, lead, cell, slopeCost: relaxed ? 4.0 : 6.0, waterCost: relaxed ? 14 : 24, gradeMargin: 0.95,
+    buildingCost: 8, lead, cell, slopeCost: relaxed ? 4.0 : 6.0, waterCost: relaxed ? 14 : 24, networkCost: 2, gradeMargin: 0.95,
     maxExpand: 140000, rmax: 34, rgood: 9, minR: 5, retries: 2,
   }));
   if (typeof plan === 'string') return plan;
